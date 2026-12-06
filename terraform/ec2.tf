@@ -70,3 +70,25 @@ module "ansible_controller" {
     Name = "devops-ansible-controller"
   }
 }
+
+module "prometheus_monitoring" {
+  source  = "terraform-aws-modules/ec2-instance/aws"
+  version = "6.4.1"
+
+  name          = "prometheus_monitoring"
+  ami           = data.aws_ami.my_ami.id
+  instance_type = "t3.micro"
+
+  create_security_group  = false
+  vpc_security_group_ids = [module.private_security_group.id]
+  subnet_id              = module.vpc.private_subnets[0]
+  private_ip             = "10.0.0.136"
+
+  # Session Manager uses the instance profile, not an SSH key pair.
+  iam_instance_profile        = data.aws_iam_instance_profile.my_ssm_profile.name
+  associate_public_ip_address = false
+
+  tags = {
+    Name = "prometheus_monitoring"
+  }
+}

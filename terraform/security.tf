@@ -1,3 +1,6 @@
+data "http" "myip" {
+  url = "https://ifconfig.me/ip"
+}
 module "public_security_group" {
   source  = "terraform-aws-modules/security-group/aws"
   version = "6.0.0"
@@ -16,6 +19,13 @@ module "public_security_group" {
       cidr_ipv4   = "0.0.0.0/0"
     }
 
+    node_exporter = {
+      description = "Node Exporter metrics from VPC subnets only"
+      ip_protocol = "tcp"
+      from_port   = 9100
+      to_port     = 9100
+      cidr_ipv4   = module.vpc.vpc_cidr_block
+    }
     ssh = {
       description = "SSH from VPC subnets only"
       ip_protocol = "tcp"
@@ -49,12 +59,20 @@ module "private_security_group" {
   vpc_id          = module.vpc.vpc_id
 
   ingress_rules = {
+    prometheus = {
+      description = "Prometheus from the Ansible controller only"
+      ip_protocol = "tcp"
+      from_port   = 9010
+      to_port     = 9010
+      cidr_ipv4   = "${chomp(data.http.myip.body)}/32"
+    }
+
     ssh = {
       description = "SSH from VPC subnets only"
       ip_protocol = "tcp"
       from_port   = 22
       to_port     = 22
-      cidr_ipv4   = module.vpc.vpc_cidr_block
+      cidr_ipv4   = "${chomp(data.http.myip.body)}/32"
     }
   }
 
@@ -78,14 +96,4 @@ module "private_security_group" {
   tags = {
     Name = "devops-private-sg"
   }
-}
-
-output "public_security_group_id" {
-  description = "Security group ID to attach to public instances."
-  value       = module.public_security_group.id
-}
-
-output "private_security_group_id" {
-  description = "Security group ID to attach to private instances."
-  value       = module.private_security_group.id
 }
