@@ -1,0 +1,76 @@
+---
+- name: Deploy the ECR web app
+  hosts: web_servers
+  become: true
+  gather_facts: false
+  vars:
+    app_image: "{{ ecr_repository_url }}:{{ image_tag }}"
+    ecr_registry: "{{ ecr_repository_url.split('/')[0] }}"
+    app_docker_config: /etc/devops-web-server/docker
+
+  pre_tasks:
+    - name: Require a valid image tag
+      ansible.builtin.assert:
+        that:
+          - (image_tag | default('') | string) is match('^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$')
+        fail_msg: Pass an existing ECR image tag with -e image_tag=<tag>.
+
+    - name: Wait for the web server to accept SSM sessions
+      ansible.builtin.wait_for_connection:
+        timeout: 300
+
+  tasks:
+    - name: Install Docker and the ECR credential helper
+      ansible.builtin.apt:
+        name:
+          - docker.io
+          - amazon-ecr-credential-helper
+          - python3-requests
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Enable and start Docker
+      ansible.builtin.systemd_service:
+        name: docker
+        enabled: true
+        state: started
+
+    - name: Create the app's Docker configuration directory
+      ansible.builtin.file:
+        path: "{{ app_docker_config }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0700"
+
+    - name: Configure Docker to authenticate to ECR with the instance role
+      ansible.builtin.copy:
+        dest: "{{ app_docker_config }}/config.json"
+        content: "{{ {'credHelpers': {ecr_registry: 'ecr-login'}} | to_nice_json }}\n"
+        owner: root
+        group: root
+        mode: "0600"
+
+    - name: Pull the image and run the app on port 80
+      community.docker.docker_container:
+        name: devops-web-server
+        image: "{{ app_image }}"
+        image_name_mismatch: recreate
+        pull: missing
+        published_ports:
+          - "80:80"
+        restart_policy: unless-stopped
+        state: started
+      environment:
+        DOCKER_CONFIG: "{{ app_docker_config }}"
+        AWS_ECR_DISABLE_CACHE: "true"
+
+    - name: Verify the app responds over HTTP
+      ansible.builtin.uri:
+        url: http://127.0.0.1:80/
+        status_code: 200
+      register: app_http
+      until: app_http.status == 200
+      retries: 10
+      delay: 3

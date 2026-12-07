@@ -16,8 +16,12 @@ terraform {
   }
 }
 
+locals {
+  aws_region = "ap-southeast-1"
+}
+
 provider "aws" {
-  region = "ap-southeast-1a"
+  region = local.aws_region
 }
 
 data "aws_caller_identity" "my_account" {}

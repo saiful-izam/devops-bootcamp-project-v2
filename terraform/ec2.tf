@@ -39,7 +39,7 @@ module "web_server" {
   subnet_id              = module.vpc.public_subnets[0]
   private_ip             = "10.0.0.5"
 
-  iam_instance_profile = data.aws_iam_instance_profile.my_ssm_profile.name
+  iam_instance_profile = aws_iam_instance_profile.deployment["web-server"].name
   key_name             = "pulek-key"
 
   associate_public_ip_address = false
@@ -62,9 +62,13 @@ module "ansible_controller" {
   subnet_id              = module.vpc.private_subnets[0]
   private_ip             = "10.0.0.135"
 
-  # Session Manager uses the instance profile, not an SSH key pair.
-  iam_instance_profile        = data.aws_iam_instance_profile.my_ssm_profile.name
+  iam_instance_profile        = aws_iam_instance_profile.deployment["ansible-controller"].name
   associate_public_ip_address = false
+
+  user_data = templatefile("${path.module}/../ansible/bootstrap-controller.sh.tftpl", {
+    collections = file("${path.module}/../ansible/requirements.yml")
+  })
+  user_data_replace_on_change = true
 
   tags = {
     Name = "devops-ansible-controller"
