@@ -17,7 +17,7 @@ terraform {
 }
 
 provider "aws" {
-  region = "ap-southeast-1"
+  region = "ap-southeast-1a"
 }
 
 data "aws_caller_identity" "my_account" {}
