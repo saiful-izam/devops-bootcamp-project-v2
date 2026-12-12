@@ -9,12 +9,26 @@
       ansible.builtin.wait_for_connection:
         timeout: 300
 
+    - name: Use the Ubuntu HTTPS archive for Node Exporter packages
+      ansible.builtin.replace:
+        path: /etc/apt/sources.list.d/ubuntu.sources
+        regexp: '^URIs: https?://[^ /]+\.ec2\.archive\.ubuntu\.com/ubuntu/?$'
+        replace: 'URIs: https://archive.ubuntu.com/ubuntu/'
+      register: web_ubuntu_archive
+
+    - name: Use HTTPS for the remaining web server Ubuntu repositories
+      ansible.builtin.replace:
+        path: /etc/apt/sources.list.d/ubuntu.sources
+        regexp: '^URIs: http://'
+        replace: 'URIs: https://'
+      register: web_ubuntu_https
+
     - name: Install Node Exporter
       ansible.builtin.apt:
         name: prometheus-node-exporter
         state: present
         update_cache: true
-        cache_valid_time: 3600
+        cache_valid_time: "{{ 0 if (web_ubuntu_archive.changed or web_ubuntu_https.changed) else 3600 }}"
 
     - name: Enable and start Node Exporter
       ansible.builtin.systemd_service:
