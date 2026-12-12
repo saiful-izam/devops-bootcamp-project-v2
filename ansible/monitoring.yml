@@ -1,0 +1,335 @@
+---
+- name: Export metrics from the web server
+  hosts: web_servers
+  become: true
+  gather_facts: false
+
+  tasks:
+    - name: Wait for the web server over SSM
+      ansible.builtin.wait_for_connection:
+        timeout: 300
+
+    - name: Install Node Exporter
+      ansible.builtin.apt:
+        name: prometheus-node-exporter
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Enable and start Node Exporter
+      ansible.builtin.systemd_service:
+        name: prometheus-node-exporter
+        enabled: true
+        state: started
+
+- name: Configure the private monitoring server
+  hosts: monitoring_servers
+  become: true
+  gather_facts: false
+  vars:
+    grafana_admin_env: /etc/grafana/devops-admin.env
+    tunnel_token_file: /etc/devops-cloudflared/token
+
+  tasks:
+    - name: Wait for the monitoring server over SSM
+      ansible.builtin.wait_for_connection:
+        timeout: 300
+
+    - name: Use the Ubuntu HTTPS archive instead of the regional EC2 mirror
+      ansible.builtin.replace:
+        path: /etc/apt/sources.list.d/ubuntu.sources
+        regexp: '^URIs: https?://[^ /]+\.ec2\.archive\.ubuntu\.com/ubuntu/?$'
+        replace: 'URIs: https://archive.ubuntu.com/ubuntu/'
+      register: ubuntu_archive
+
+    - name: Use HTTPS for the remaining Ubuntu repositories
+      ansible.builtin.replace:
+        path: /etc/apt/sources.list.d/ubuntu.sources
+        regexp: '^URIs: http://'
+        replace: 'URIs: https://'
+      register: ubuntu_https
+
+    - name: Create the APT keyring directory
+      ansible.builtin.file:
+        path: /etc/apt/keyrings
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Download the Grafana APT signing key
+      ansible.builtin.get_url:
+        url: https://apt.grafana.com/gpg-full.key
+        dest: /etc/apt/keyrings/grafana.asc
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Configure the Grafana APT repository
+      ansible.builtin.copy:
+        dest: /etc/apt/sources.list.d/grafana.list
+        content: "deb [signed-by=/etc/apt/keyrings/grafana.asc] https://apt.grafana.com stable main\n"
+        owner: root
+        group: root
+        mode: "0644"
+      register: grafana_repo
+
+    - name: Install Prometheus and Grafana without starting unconfigured services
+      ansible.builtin.apt:
+        name:
+          - prometheus
+          - grafana
+          - openssl
+        state: present
+        update_cache: true
+        cache_valid_time: "{{ 0 if (ubuntu_archive.changed or ubuntu_https.changed or grafana_repo.changed) else 3600 }}"
+        install_recommends: false
+        policy_rc_d: 101
+
+    - name: Configure Prometheus to scrape the web server
+      ansible.builtin.copy:
+        dest: /etc/prometheus/prometheus.yml
+        content: |
+          global:
+            scrape_interval: 15s
+          scrape_configs:
+            - job_name: web
+              static_configs:
+                - targets: ["{{ web_private_ip }}:9100"]
+        validate: /usr/bin/promtool check config %s
+        owner: root
+        group: prometheus
+        mode: "0640"
+      notify: Restart Prometheus
+
+    - name: Bind Prometheus to loopback
+      ansible.builtin.lineinfile:
+        path: /etc/default/prometheus
+        regexp: '^ARGS='
+        line: 'ARGS="--web.listen-address=127.0.0.1:9090"'
+      notify: Restart Prometheus
+
+    - name: Generate the initial Grafana admin password on the monitoring host
+      ansible.builtin.shell: |
+        set -eu
+        umask 077
+        password_file=$(mktemp /etc/grafana/.devops-admin.XXXXXX)
+        trap 'rm -f "$password_file"' EXIT
+        password=$(/usr/bin/openssl rand -hex 32)
+        printf 'GF_SECURITY_ADMIN_PASSWORD=%s\n' "$password" > "$password_file"
+        ln "$password_file" {{ grafana_admin_env | quote }} || test -s {{ grafana_admin_env | quote }}
+      args:
+        creates: "{{ grafana_admin_env }}"
+      no_log: true
+
+    - name: Create the Grafana systemd drop-in directory
+      ansible.builtin.file:
+        path: /etc/systemd/system/grafana-server.service.d
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Bind Grafana to loopback and require authentication
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/grafana-server.service.d/devops.conf
+        content: |
+          [Service]
+          EnvironmentFile={{ grafana_admin_env }}
+          Environment=GF_SERVER_HTTP_ADDR=127.0.0.1
+          Environment=GF_SERVER_HTTP_PORT=3000
+          Environment=GF_AUTH_ANONYMOUS_ENABLED=false
+          Environment=GF_USERS_ALLOW_SIGN_UP=false
+          {% if grafana_hostname | default('', true) %}
+          Environment=GF_SERVER_ROOT_URL=https://{{ grafana_hostname }}/
+          Environment=GF_SECURITY_COOKIE_SECURE=true
+          {% endif %}
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Restart Grafana
+
+    - name: Provision the Prometheus data source in Grafana
+      ansible.builtin.copy:
+        dest: /etc/grafana/provisioning/datasources/devops-prometheus.yml
+        content: |
+          apiVersion: 1
+          datasources:
+            - name: DevOps Prometheus
+              uid: devops-prometheus
+              type: prometheus
+              access: proxy
+              url: http://127.0.0.1:9090
+        owner: root
+        group: grafana
+        mode: "0640"
+      notify: Restart Grafana
+
+    - name: Apply Prometheus and Grafana configuration changes
+      ansible.builtin.meta: flush_handlers
+
+    - name: Enable and start Prometheus and Grafana
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+        enabled: true
+        state: started
+      loop:
+        - prometheus
+        - grafana-server
+
+    - name: Verify Prometheus is scraping the web target successfully
+      ansible.builtin.uri:
+        url: 'http://127.0.0.1:9090/api/v1/query?query=up%7Bjob%3D%22web%22%7D'
+        use_proxy: false
+      register: prometheus_query
+      until: >-
+        (prometheus_query.json | default({})).get('data', {}).get('result', [])
+        | map(attribute='value') | map('last') | list == ['1']
+      retries: 12
+      delay: 5
+
+    - name: Verify Grafana responds locally
+      ansible.builtin.uri:
+        url: http://127.0.0.1:3000/api/health
+        use_proxy: false
+      register: grafana_health
+      until: (grafana_health.json | default({})).get('database') == 'ok'
+      retries: 12
+      delay: 5
+
+    - name: Configure the Cloudflare connector
+      when: cloudflare_token_secret | default('', true) | length > 0
+      block:
+        - name: Check that a reused Grafana database rejects the default password
+          ansible.builtin.uri:
+            url: http://127.0.0.1:3000/api/user
+            url_username: admin
+            url_password: admin
+            force_basic_auth: true
+            use_proxy: false
+            status_code:
+              - 200
+              - 401
+          register: grafana_default_login
+
+        - name: Require non-default Grafana credentials before starting the tunnel
+          ansible.builtin.assert:
+            that: grafana_default_login.status == 401
+            fail_msg: Change the existing Grafana admin password before enabling Cloudflare Tunnel.
+
+        - name: Download the Cloudflare APT signing key
+          ansible.builtin.get_url:
+            url: https://pkg.cloudflare.com/cloudflare-main.gpg
+            dest: /etc/apt/keyrings/cloudflare-main.gpg
+            owner: root
+            group: root
+            mode: "0644"
+
+        - name: Configure the cloudflared APT repository
+          ansible.builtin.copy:
+            dest: /etc/apt/sources.list.d/cloudflared.list
+            content: "deb [signed-by=/etc/apt/keyrings/cloudflare-main.gpg] https://pkg.cloudflare.com/cloudflared any main\n"
+            owner: root
+            group: root
+            mode: "0644"
+          register: cloudflared_repo
+
+        - name: Install cloudflared and the AWS SDK for token retrieval
+          ansible.builtin.apt:
+            name:
+              - cloudflared
+              - python3-boto3
+            state: present
+            update_cache: true
+            cache_valid_time: "{{ 0 if cloudflared_repo.changed else 3600 }}"
+            policy_rc_d: 101
+
+        - name: Create the private tunnel credential directory
+          ansible.builtin.file:
+            path: "{{ tunnel_token_file | dirname }}"
+            state: directory
+            owner: root
+            group: root
+            mode: "0700"
+
+        - name: Fetch the tunnel token directly from Secrets Manager on the monitoring host
+          ansible.builtin.script:
+            cmd: >-
+              files/fetch-tunnel-token.py
+              {{ ansible_aws_ssm_region | quote }}
+              {{ cloudflare_token_secret | quote }}
+              {{ tunnel_token_file | quote }}
+            executable: /usr/bin/python3
+          register: tunnel_token
+          changed_when: "'updated' in tunnel_token.stdout_lines"
+          notify: Restart cloudflared
+
+        - name: Install the managed tunnel service
+          ansible.builtin.copy:
+            dest: /etc/systemd/system/devops-cloudflared.service
+            content: |
+              [Unit]
+              Description=DevOps Grafana Cloudflare Tunnel
+              Wants=network-online.target
+              After=network-online.target grafana-server.service
+
+              [Service]
+              DynamicUser=yes
+              LoadCredential=token:{{ tunnel_token_file }}
+              ExecStart=/usr/bin/cloudflared tunnel --no-autoupdate run --token-file ${CREDENTIALS_DIRECTORY}/token
+              Restart=on-failure
+              RestartSec=5s
+
+              [Install]
+              WantedBy=multi-user.target
+            owner: root
+            group: root
+            mode: "0644"
+          notify: Restart cloudflared
+
+        - name: Apply connector configuration changes
+          ansible.builtin.meta: flush_handlers
+
+        - name: Enable and start the connector
+          ansible.builtin.systemd_service:
+            name: devops-cloudflared
+            enabled: true
+            state: started
+
+    - name: Disable a previously configured connector when Cloudflare is turned off
+      when: not (cloudflare_token_secret | default('', true))
+      block:
+        - name: Check for the managed tunnel service
+          ansible.builtin.stat:
+            path: /etc/systemd/system/devops-cloudflared.service
+          register: tunnel_service
+
+        - name: Stop and disable the managed tunnel service
+          ansible.builtin.systemd_service:
+            name: devops-cloudflared
+            enabled: false
+            state: stopped
+          when: tunnel_service.stat.exists
+
+        - name: Remove the unused tunnel credential
+          ansible.builtin.file:
+            path: "{{ tunnel_token_file }}"
+            state: absent
+
+  handlers:
+    - name: Restart Prometheus
+      ansible.builtin.systemd_service:
+        name: prometheus
+        state: restarted
+
+    - name: Restart Grafana
+      ansible.builtin.systemd_service:
+        name: grafana-server
+        daemon_reload: true
+        state: restarted
+
+    - name: Restart cloudflared
+      ansible.builtin.systemd_service:
+        name: devops-cloudflared
+        daemon_reload: true
+        state: restarted

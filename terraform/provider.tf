@@ -6,13 +6,18 @@ terraform {
       source  = "hashicorp/aws"
       version = "~> 6.0"
     }
+    cloudflare = {
+      source  = "cloudflare/cloudflare"
+      version = "~> 5.18.0"
+    }
   }
 
   backend "s3" {
     bucket       = "devops-bootcamp-terraform-saiful-izam"
-    key          = "devops-bootcamp-project/terraform.tfstate"
+    key          = "final-project/terraform.tfstate"
     region       = "ap-southeast-1"
     use_lockfile = true
+    encrypt      = true
   }
 }
 

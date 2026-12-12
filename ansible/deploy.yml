@@ -7,6 +7,9 @@
     app_image: "{{ ecr_repository_url }}:{{ image_tag }}"
     ecr_registry: "{{ ecr_repository_url.split('/')[0] }}"
     app_docker_config: /etc/devops-web-server/docker
+    app_docker_environment:
+      DOCKER_CONFIG: "{{ app_docker_config }}"
+      AWS_ECR_DISABLE_CACHE: "true"
 
   pre_tasks:
     - name: Require a valid image tag
@@ -52,25 +55,72 @@
         group: root
         mode: "0600"
 
-    - name: Pull the image and run the app on port 80
-      community.docker.docker_container:
-        name: devops-web-server
-        image: "{{ app_image }}"
-        image_name_mismatch: recreate
-        pull: missing
-        published_ports:
-          - "80:80"
-        restart_policy: unless-stopped
-        state: started
-      environment:
-        DOCKER_CONFIG: "{{ app_docker_config }}"
-        AWS_ECR_DISABLE_CACHE: "true"
+    - name: Pull the app image before changing the running service
+      community.docker.docker_image_pull:
+        name: "{{ app_image }}"
+        pull: not_present
+      environment: "{{ app_docker_environment }}"
 
-    - name: Verify the app responds over HTTP
-      ansible.builtin.uri:
-        url: http://127.0.0.1:80/
-        status_code: 200
-      register: app_http
-      until: app_http.status == 200
-      retries: 10
-      delay: 3
+    - name: Check whether the previous host Nginx service is installed
+      ansible.builtin.service_facts:
+
+    - name: Deploy the app on port 80
+      vars:
+        host_nginx: "{{ ansible_facts.services.get('nginx.service', {}) }}"
+      block:
+        - name: Stop the previous host Nginx service for the cutover
+          ansible.builtin.systemd_service:
+            name: nginx
+            state: stopped
+          when: host_nginx.get('state') == 'running'
+
+        - name: Run the app on port 80
+          community.docker.docker_container:
+            name: devops-web-server
+            image: "{{ app_image }}"
+            image_name_mismatch: recreate
+            pull: missing
+            published_ports:
+              - "80:80"
+            restart_policy: unless-stopped
+            state: started
+          environment: "{{ app_docker_environment }}"
+
+        - name: Verify the app responds over HTTP
+          ansible.builtin.uri:
+            url: http://127.0.0.1:80/
+            status_code: 200
+          register: app_http
+          until: app_http.status == 200
+          retries: 10
+          delay: 3
+
+        - name: Disable the previous host Nginx service at boot
+          ansible.builtin.systemd_service:
+            name: nginx
+            enabled: false
+          when: host_nginx and host_nginx.get('status') != 'not-found'
+
+      rescue:
+        - name: Restore the previous Nginx service if it was running
+          when: host_nginx.get('state') == 'running'
+          block:
+            - name: Check for a running app container
+              community.docker.docker_container_info:
+                name: devops-web-server
+              register: failed_app
+
+            - name: Release port 80 if the app container is running
+              community.docker.docker_container:
+                name: devops-web-server
+                state: stopped
+              when: failed_app.exists and failed_app.container.State.Running
+
+            - name: Restart the previous host Nginx service
+              ansible.builtin.systemd_service:
+                name: nginx
+                state: started
+
+        - name: Report the unsuccessful deployment
+          ansible.builtin.fail:
+            msg: "Web deployment failed at '{{ ansible_failed_task.name }}'."

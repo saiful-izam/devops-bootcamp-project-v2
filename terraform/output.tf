@@ -28,6 +28,11 @@ output "ansible_controller_instance_id" {
   value       = module.ansible_controller.id
 }
 
+output "monitoring_instance_id" {
+  description = "Instance ID for opening a Session Manager session to the monitoring server."
+  value       = module.prometheus_monitoring.id
+}
+
 output "public_security_group_id" {
   description = "Security group ID to attach to public instances."
   value       = module.public_security_group.id

@@ -1,3 +1,8 @@
+locals {
+  web_private_ip        = "10.0.0.5"
+  monitoring_private_ip = "10.0.0.136"
+}
+
 module "vpc" {
   source  = "terraform-aws-modules/vpc/aws"
   version = "6.9.0"

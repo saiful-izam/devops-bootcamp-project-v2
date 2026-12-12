@@ -12,7 +12,7 @@ data "aws_iam_policy_document" "deployment_trust" {
 }
 
 resource "aws_iam_role" "deployment" {
-  for_each = toset(["ansible-controller", "web-server"])
+  for_each = toset(["ansible-controller", "monitoring", "web-server"])
 
   name               = "devops-${each.key}"
   assume_role_policy = data.aws_iam_policy_document.deployment_trust.json
@@ -56,6 +56,23 @@ resource "aws_iam_role_policy" "web_server_ecr" {
   policy = data.aws_iam_policy_document.web_server_ecr.json
 }
 
+data "aws_iam_policy_document" "monitoring_tunnel_token" {
+  count = var.cloudflare == null ? 0 : 1
+
+  statement {
+    actions   = ["secretsmanager:GetSecretValue"]
+    resources = [aws_secretsmanager_secret.cloudflare_tunnel_token[0].arn]
+  }
+}
+
+resource "aws_iam_role_policy" "monitoring_tunnel_token" {
+  count = var.cloudflare == null ? 0 : 1
+
+  name   = "read-cloudflare-tunnel-token"
+  role   = aws_iam_role.deployment["monitoring"].name
+  policy = data.aws_iam_policy_document.monitoring_tunnel_token[0].json
+}
+
 resource "aws_s3_bucket" "ansible" {
   bucket_prefix = "devops-ansible-"
 }
@@ -91,6 +108,7 @@ data "aws_iam_policy_document" "ansible_controller" {
     actions = ["ssm:StartSession"]
     resources = [
       module.web_server.arn,
+      module.prometheus_monitoring.arn,
       "arn:${data.aws_partition.current.partition}:ssm:${local.aws_region}:${data.aws_caller_identity.my_account.account_id}:document/SSM-SessionManagerRunShell",
     ]
   }
@@ -117,8 +135,11 @@ data "aws_iam_policy_document" "ansible_controller" {
   }
 
   statement {
-    actions   = ["s3:DeleteObject", "s3:GetObject", "s3:PutObject"]
-    resources = ["${aws_s3_bucket.ansible.arn}/${module.web_server.id}/*"]
+    actions = ["s3:DeleteObject", "s3:GetObject", "s3:PutObject"]
+    resources = [
+      "${aws_s3_bucket.ansible.arn}/${module.web_server.id}/*",
+      "${aws_s3_bucket.ansible.arn}/${module.prometheus_monitoring.id}/*",
+    ]
   }
 }
 
@@ -130,20 +151,37 @@ resource "aws_iam_role_policy" "ansible_controller" {
 
 resource "aws_s3_object" "ansible_deployment" {
   for_each = {
-    "deploy.yml" = file("${path.module}/../ansible/deploy.yml")
+    "deploy.yml"                  = file("${path.module}/../ansible/deploy.yml")
+    "monitoring.yml"              = file("${path.module}/../ansible/monitoring.yml")
+    "files/fetch-tunnel-token.py" = file("${path.module}/../ansible/files/fetch-tunnel-token.py")
     "inventory.yml" = yamlencode({
-      web_servers = {
-        hosts = {
-          web_server = {
-            ansible_host = module.web_server.id
-          }
-        }
+      all = {
         vars = {
           ansible_connection          = "amazon.aws.aws_ssm"
           ansible_aws_ssm_bucket_name = aws_s3_bucket.ansible.id
           ansible_aws_ssm_region      = local.aws_region
           ansible_python_interpreter  = "/usr/bin/python3"
-          ecr_repository_url          = aws_ecr_repository.web_server.repository_url
+        }
+        children = {
+          web_servers = {
+            hosts = {
+              web_server = {
+                ansible_host       = module.web_server.id
+                web_private_ip     = local.web_private_ip
+                ecr_repository_url = aws_ecr_repository.web_server.repository_url
+              }
+            }
+          }
+          monitoring_servers = {
+            hosts = {
+              monitoring_server = {
+                ansible_host            = module.prometheus_monitoring.id
+                web_private_ip          = local.web_private_ip
+                grafana_hostname        = try(var.cloudflare.grafana_hostname, null)
+                cloudflare_token_secret = one(aws_secretsmanager_secret.cloudflare_tunnel_token[*].name)
+              }
+            }
+          }
         }
       }
     })
@@ -152,7 +190,7 @@ resource "aws_s3_object" "ansible_deployment" {
   bucket       = aws_s3_bucket.ansible.id
   key          = "deployment/${each.key}"
   content      = each.value
-  content_type = "application/yaml"
+  content_type = endswith(each.key, ".yml") ? "application/yaml" : "text/x-python"
 }
 
 output "ansible_deployment_bucket" {

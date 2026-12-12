@@ -8,10 +8,6 @@ data "aws_ami" "my_ami" {
   }
 }
 
-data "aws_iam_instance_profile" "my_ssm_profile" {
-  name = "SSM-EC2-role"
-}
-
 resource "aws_eip" "elastic_ip" {
   domain = "vpc"
 
@@ -35,13 +31,12 @@ module "web_server" {
   ami           = data.aws_ami.my_ami.id
   instance_type = "t3.micro"
 
+  create_security_group  = false
   vpc_security_group_ids = [module.public_security_group.id]
   subnet_id              = module.vpc.public_subnets[0]
-  private_ip             = "10.0.0.5"
+  private_ip             = local.web_private_ip
 
-  iam_instance_profile = aws_iam_instance_profile.deployment["web-server"].name
-  key_name             = "pulek-key"
-
+  iam_instance_profile        = aws_iam_instance_profile.deployment["web-server"].name
   associate_public_ip_address = false
 
   tags = {
@@ -73,26 +68,27 @@ module "ansible_controller" {
   tags = {
     Name = "devops-ansible-controller"
   }
+
+  depends_on = [module.vpc]
 }
 
 module "prometheus_monitoring" {
   source  = "terraform-aws-modules/ec2-instance/aws"
   version = "6.4.1"
 
-  name          = "prometheus_monitoring"
+  name          = "devops-monitoring"
   ami           = data.aws_ami.my_ami.id
   instance_type = "t3.micro"
 
   create_security_group  = false
   vpc_security_group_ids = [module.private_security_group.id]
   subnet_id              = module.vpc.private_subnets[0]
-  private_ip             = "10.0.0.136"
+  private_ip             = local.monitoring_private_ip
 
-  # Session Manager uses the instance profile, not an SSH key pair.
-  iam_instance_profile        = data.aws_iam_instance_profile.my_ssm_profile.name
+  iam_instance_profile        = aws_iam_instance_profile.deployment["monitoring"].name
   associate_public_ip_address = false
 
   tags = {
-    Name = "prometheus_monitoring"
+    Name = "devops-monitoring"
   }
 }

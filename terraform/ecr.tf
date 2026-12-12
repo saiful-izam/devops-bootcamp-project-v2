@@ -1,5 +1,5 @@
 resource "aws_ecr_repository" "web_server" {
-  name                 = "devops-web-server"
+  name                 = "devops-bootcamp/final-project-saiful"
   image_tag_mutability = "IMMUTABLE"
 
   image_scanning_configuration {
@@ -7,7 +7,7 @@ resource "aws_ecr_repository" "web_server" {
   }
 
   tags = {
-    Name = "devops-web-server"
+    Name = "ecr-final-project-saiful"
   }
 }
 
