@@ -9,7 +9,7 @@ This project deploys **Saiful Fighter**, a customized Ship microsite, on AWS EC2
 | Ship application | [web.saiful-izam.my](https://web.saiful-izam.my/) |
 | Grafana monitoring | [monitoring.saiful-izam.my](https://monitoring.saiful-izam.my/) (sign-in required) |
 | GitHub repository | [saiful-izam/devops-bootcamp-project-v2](https://github.com/saiful-izam/devops-bootcamp-project-v2) |
-| Documentation | [docs.saiful-izam.my](https://docs.saiful-izam.my/) · [Architecture](architecture.md) · [Deployment runbook](#plan-and-deploy) · [Screenshots](#deployment-evidence) |
+| Documentation | [docs.saiful-izam.my](https://docs.saiful-izam.my/) · [Architecture](#architecture) · [Deployment runbook](#plan-and-deploy) · [Screenshots](#deployment-evidence) |
 
 ## Repository layout
 
@@ -25,7 +25,9 @@ The app is based on [Infratify/ship](https://github.com/Infratify/ship). The pro
 
 ## Architecture
 
-[`terraform/`](terraform/) implements the [network architecture](architecture.md) in `ap-southeast-1`. The VPC (`10.0.0.0/24`) and both subnets are in `ap-southeast-1a`.
+[`terraform/`](terraform/) provisions the network in `ap-southeast-1`. The VPC (`10.0.0.0/24`) and both subnets are in `ap-southeast-1a`.
+
+![VPC network diagram](vpc-design.png)
 
 | Subnet | CIDR | Route table | Default IPv4 route |
 | --- | --- | --- | --- |
@@ -48,7 +50,7 @@ The web server is the only instance with a public IP. All three instances use Se
 | --- | --- |
 | Pull request to `main` that changes `app/**` or the App CI workflow | Run tests and build the `linux/amd64` Docker image |
 | Push to `main` matching the same paths | Test, build, and publish the image to ECR using GitHub OIDC |
-| Push to `main` that changes the README, architecture, docs assets, or docs workflow | Publish the documentation to Cloudflare Workers |
+| Push to `main` that changes the README, docs assets, or docs workflow | Publish the documentation to Cloudflare Workers |
 | Run `deploy.yml` from the Ansible controller | Deploy the selected ECR image tag to the web server and check HTTP |
 | Run `monitoring.yml` from the Ansible controller | Configure Node Exporter, Prometheus, Grafana, and the Cloudflare Tunnel connector |
 
@@ -56,7 +58,7 @@ Publishing an image does not deploy it to EC2. Use the tag in the **Push the ima
 
 ### Publish the documentation
 
-[Deploy documentation](.github/workflows/docs-deploy.yml) renders this README as the homepage and publishes the architecture page and screenshots at [docs.saiful-izam.my](https://docs.saiful-izam.my/).
+[Deploy documentation](.github/workflows/docs-deploy.yml) publishes this README, including the VPC diagram and screenshots, at [docs.saiful-izam.my](https://docs.saiful-izam.my/).
 
 In GitHub, under **Settings → Secrets and variables → Actions**, set the `CLOUDFLARE_ACCOUNT_ID` repository variable and the `CLOUDFLARE_DOCS_API_TOKEN` repository secret. Create a dedicated Cloudflare API token scoped to your account and the `saiful-izam.my` zone, with **Workers Scripts: Edit**, **Workers Routes: Edit**, and **Zone: Read**. The first successful deployment registers the Worker’s custom domain, and Cloudflare provisions DNS and TLS. Once the workflow is on `main`, you can also run it manually from the Actions tab.
 

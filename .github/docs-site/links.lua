@@ -8,8 +8,6 @@ function Link(link)
 
   if path == "README.md" then
     link.target = "/" .. suffix
-  elseif path == "architecture.md" then
-    link.target = "/architecture" .. suffix
   elseif path:sub(-1) == "/" then
     link.target = repo .. "/tree/main/" .. path .. suffix
   else
