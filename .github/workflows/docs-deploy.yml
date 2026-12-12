@@ -1,0 +1,51 @@
+name: Deploy documentation
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - README.md
+      - architecture.md
+      - docs/**
+      - vpc-design.png
+      - .github/docs-site/**
+      - .github/workflows/docs-deploy.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docs-production
+
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      CF_SEND_TELEMETRY: 'false'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - name: Install Pandoc
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pandoc
+      - name: Build documentation
+        run: bash .github/docs-site/build.sh
+      - name: Deploy static assets to Cloudflare
+        working-directory: .github/docs-site
+        run: npx --yes cf@1.1.0 deploy public
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_DOCS_API_TOKEN }}
+      - name: Verify public site
+        run: |
+          curl --fail --silent --show-error --retry 6 --retry-all-errors --max-time 15 \
+            https://docs.saiful-izam.my/ -o "$RUNNER_TEMP/docs-home.html"
+          grep -F '<title>DevOps Bootcamp Project</title>' "$RUNNER_TEMP/docs-home.html"
