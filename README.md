@@ -156,13 +156,15 @@ Terraform creates the ECR repository and a GitHub OIDC role that can publish onl
    terraform -chdir=terraform output -raw cloudflare_tunnel_token_secret
    ```
 
-2. On the controller, download the latest deployment files as in the web deployment instructions, then run:
+2. Apply the Terraform changes to publish the playbook and its Compose template. On the controller, download the latest deployment files as in the web deployment instructions, then run:
 
    ```sh
    /opt/ansible/bin/ansible-playbook -i inventory.yml monitoring.yml
    ```
 
-   This installs Node Exporter on the web server, checks that Prometheus reports its target `UP`, provisions the Prometheus data source in Grafana, and starts the tunnel if configured. The monitoring instance reads the connector token directly from Secrets Manager. After rotating it, update the secret and rerun the playbook.
+    This installs Node Exporter on the web server and starts Prometheus and Grafana with Docker Compose on the monitoring instance. On an existing installation, it stops and disables the package services and reuses their data directories. It checks that Prometheus reports its target `UP`, provisions the Grafana data source, and starts the tunnel if configured. After rotating the connector token, update it in Secrets Manager and rerun the playbook.
+
+    To allow visitors to open an existing dashboard without a Grafana login, rerun the playbook with `-e grafana_allow_anonymous=true` and share the dashboard's direct URL. Anonymous users have Viewer access in the Grafana organization; `/login` remains available for admin sign-in.
 
 3. On first Grafana setup, get the initial `admin` password from the monitoring instance. Use existing credentials if it already has a Grafana database.
 
@@ -180,7 +182,7 @@ Terraform creates the ECR repository and a GitHub OIDC role that can publish onl
      --parameters '{"portNumber":["3000"],"localPortNumber":["3000"]}'
    ```
 
-4. In Grafana, select the provisioned **DevOps Prometheus** data source (`http://127.0.0.1:9090`) and run `up{job="web"}` in **Explore**. A result of `1` means Prometheus can scrape Node Exporter at `10.0.0.5:9100`. When Cloudflare is enabled, verify the deployed Grafana endpoint:
+4. In Grafana, select the provisioned **DevOps Prometheus** data source (`http://prometheus:9090` on the Compose network) and run `up{job="web"}` in **Explore**. A result of `1` means Prometheus can scrape Node Exporter at `10.0.0.5:9100`. When Cloudflare is enabled, verify the deployed Grafana endpoint:
 
    ```sh
    curl --fail https://monitoring.saiful-izam.my/api/health

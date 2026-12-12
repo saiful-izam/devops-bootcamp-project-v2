@@ -42,6 +42,9 @@
   gather_facts: false
   vars:
     grafana_admin_env: /etc/grafana/devops-admin.env
+    monitoring_compose_dir: /opt/devops-monitoring
+    prometheus_image_tag: v3.17.0
+    grafana_image_tag: "13.4.0"
     tunnel_token_file: /etc/devops-cloudflared/token
 
   tasks:
@@ -71,38 +74,61 @@
         group: root
         mode: "0755"
 
-    - name: Download the Grafana APT signing key
-      ansible.builtin.get_url:
-        url: https://apt.grafana.com/gpg-full.key
-        dest: /etc/apt/keyrings/grafana.asc
-        owner: root
-        group: root
-        mode: "0644"
-
-    - name: Configure the Grafana APT repository
-      ansible.builtin.copy:
-        dest: /etc/apt/sources.list.d/grafana.list
-        content: "deb [signed-by=/etc/apt/keyrings/grafana.asc] https://apt.grafana.com stable main\n"
-        owner: root
-        group: root
-        mode: "0644"
-      register: grafana_repo
-
-    - name: Install Prometheus and Grafana without starting unconfigured services
+    - name: Install Docker Engine and the Compose plugin
       ansible.builtin.apt:
         name:
-          - prometheus
-          - grafana
+          - docker.io
+          - docker-compose-v2
           - openssl
         state: present
         update_cache: true
-        cache_valid_time: "{{ 0 if (ubuntu_archive.changed or ubuntu_https.changed or grafana_repo.changed) else 3600 }}"
+        cache_valid_time: "{{ 0 if (ubuntu_archive.changed or ubuntu_https.changed) else 3600 }}"
         install_recommends: false
-        policy_rc_d: 101
+
+    - name: Enable and start Docker
+      ansible.builtin.systemd_service:
+        name: docker
+        enabled: true
+        state: started
+
+    - name: Create directories for Compose configuration and Grafana credentials
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      loop:
+        - "{{ monitoring_compose_dir }}"
+        - "{{ grafana_admin_env | dirname }}"
+
+    - name: Inspect existing monitoring data directories
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop:
+        - /var/lib/prometheus/metrics2
+        - /var/lib/grafana
+      register: existing_monitoring_data
+
+    - name: Create missing monitoring data directories with container ownership
+      ansible.builtin.file:
+        path: "{{ item.item }}"
+        state: directory
+        owner: "{{ (item.item == '/var/lib/grafana') | ternary('472', '65534') }}"
+        group: "{{ (item.item == '/var/lib/grafana') | ternary('0', '65534') }}"
+        mode: "0750"
+      loop: "{{ existing_monitoring_data.results }}"
+      when: not item.stat.exists
+
+    - name: Read ownership of monitoring data directories for Compose
+      ansible.builtin.stat:
+        path: "{{ item.item }}"
+      loop: "{{ existing_monitoring_data.results }}"
+      register: monitoring_data
 
     - name: Configure Prometheus to scrape the web server
       ansible.builtin.copy:
-        dest: /etc/prometheus/prometheus.yml
+        dest: "{{ monitoring_compose_dir }}/prometheus.yml"
         content: |
           global:
             scrape_interval: 15s
@@ -110,18 +136,10 @@
             - job_name: web
               static_configs:
                 - targets: ["{{ web_private_ip }}:9100"]
-        validate: /usr/bin/promtool check config %s
         owner: root
-        group: prometheus
-        mode: "0640"
-      notify: Restart Prometheus
-
-    - name: Bind Prometheus to loopback
-      ansible.builtin.lineinfile:
-        path: /etc/default/prometheus
-        regexp: '^ARGS='
-        line: 'ARGS="--web.listen-address=127.0.0.1:9090"'
-      notify: Restart Prometheus
+        group: root
+        mode: "0644"
+      register: prometheus_config
 
     - name: Generate the initial Grafana admin password on the monitoring host
       ansible.builtin.shell: |
@@ -136,36 +154,9 @@
         creates: "{{ grafana_admin_env }}"
       no_log: true
 
-    - name: Create the Grafana systemd drop-in directory
-      ansible.builtin.file:
-        path: /etc/systemd/system/grafana-server.service.d
-        state: directory
-        owner: root
-        group: root
-        mode: "0755"
-
-    - name: Bind Grafana to loopback and require authentication
-      ansible.builtin.copy:
-        dest: /etc/systemd/system/grafana-server.service.d/devops.conf
-        content: |
-          [Service]
-          EnvironmentFile={{ grafana_admin_env }}
-          Environment=GF_SERVER_HTTP_ADDR=127.0.0.1
-          Environment=GF_SERVER_HTTP_PORT=3000
-          Environment=GF_AUTH_ANONYMOUS_ENABLED=false
-          Environment=GF_USERS_ALLOW_SIGN_UP=false
-          {% if grafana_hostname | default('', true) %}
-          Environment=GF_SERVER_ROOT_URL=https://{{ grafana_hostname }}/
-          Environment=GF_SECURITY_COOKIE_SECURE=true
-          {% endif %}
-        owner: root
-        group: root
-        mode: "0644"
-      notify: Restart Grafana
-
     - name: Provision the Prometheus data source in Grafana
       ansible.builtin.copy:
-        dest: /etc/grafana/provisioning/datasources/devops-prometheus.yml
+        dest: "{{ monitoring_compose_dir }}/devops-prometheus.yml"
         content: |
           apiVersion: 1
           datasources:
@@ -173,23 +164,54 @@
               uid: devops-prometheus
               type: prometheus
               access: proxy
-              url: http://127.0.0.1:9090
+              url: http://prometheus:9090
         owner: root
-        group: grafana
-        mode: "0640"
-      notify: Restart Grafana
+        group: root
+        mode: "0644"
+      register: grafana_datasource
 
-    - name: Apply Prometheus and Grafana configuration changes
-      ansible.builtin.meta: flush_handlers
+    - name: Write the monitoring Compose configuration
+      ansible.builtin.template:
+        src: monitoring-compose.yml.j2
+        dest: "{{ monitoring_compose_dir }}/compose.yml"
+        owner: root
+        group: root
+        mode: "0644"
 
-    - name: Enable and start Prometheus and Grafana
+    - name: Pull monitoring images before switching services
+      ansible.builtin.command: docker compose pull --policy missing
+      args:
+        chdir: "{{ monitoring_compose_dir }}"
+      register: monitoring_pull
+      changed_when: "'Pull complete' in monitoring_pull.stderr or 'Downloaded newer image' in monitoring_pull.stderr"
+
+    - name: Validate Prometheus configuration with the container image
+      ansible.builtin.command: >-
+        docker run --rm --network none --entrypoint /bin/promtool
+        --volume {{ (monitoring_compose_dir ~ '/prometheus.yml:/etc/prometheus/prometheus.yml:ro') | quote }}
+        quay.io/prometheus/prometheus:{{ prometheus_image_tag | quote }}
+        check config /etc/prometheus/prometheus.yml
+      changed_when: false
+
+    - name: Discover legacy package services
+      ansible.builtin.service_facts:
+
+    - name: Stop and disable legacy package services before Compose takes over
       ansible.builtin.systemd_service:
         name: "{{ item }}"
-        enabled: true
-        state: started
+        enabled: false
+        state: stopped
       loop:
-        - prometheus
-        - grafana-server
+        - prometheus.service
+        - grafana-server.service
+      when: item in ansible_facts.services and ansible_facts.services[item].status | default('') != 'not-found'
+
+    - name: Start Prometheus and Grafana with Docker Compose
+      ansible.builtin.command: docker compose up -d
+      args:
+        chdir: "{{ monitoring_compose_dir }}"
+      register: monitoring_up
+      changed_when: monitoring_up.stderr is search('Created|Recreated|Started')
 
     - name: Verify Prometheus is scraping the web target successfully
       ansible.builtin.uri:
@@ -285,7 +307,7 @@
               [Unit]
               Description=DevOps Grafana Cloudflare Tunnel
               Wants=network-online.target
-              After=network-online.target grafana-server.service
+              After=network-online.target docker.service
 
               [Service]
               DynamicUser=yes
@@ -331,17 +353,6 @@
             state: absent
 
   handlers:
-    - name: Restart Prometheus
-      ansible.builtin.systemd_service:
-        name: prometheus
-        state: restarted
-
-    - name: Restart Grafana
-      ansible.builtin.systemd_service:
-        name: grafana-server
-        daemon_reload: true
-        state: restarted
-
     - name: Restart cloudflared
       ansible.builtin.systemd_service:
         name: devops-cloudflared

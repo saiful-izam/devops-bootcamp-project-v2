@@ -1,0 +1,36 @@
+name: devops-monitoring
+
+services:
+  prometheus:
+    image: "quay.io/prometheus/prometheus:{{ prometheus_image_tag }}"
+    user: "{{ monitoring_data.results[0].stat.uid }}:{{ monitoring_data.results[0].stat.gid }}"
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:9090:9090"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - /var/lib/prometheus/metrics2:/prometheus
+    labels:
+      devops.config-checksum: "{{ prometheus_config.checksum }}"
+
+  grafana:
+    image: "grafana/grafana:{{ grafana_image_tag }}"
+    user: "{{ monitoring_data.results[1].stat.uid }}:{{ monitoring_data.results[1].stat.gid }}"
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3000:3000"
+    env_file:
+      - "{{ grafana_admin_env }}"
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "{{ (grafana_allow_anonymous | default(false) | bool) | ternary('true', 'false') }}"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_USERS_ALLOW_SIGN_UP: "false"
+{% if grafana_hostname | default('', true) %}
+      GF_SERVER_ROOT_URL: "https://{{ grafana_hostname }}/"
+      GF_SECURITY_COOKIE_SECURE: "true"
+{% endif %}
+    volumes:
+      - ./devops-prometheus.yml:/etc/grafana/provisioning/datasources/devops-prometheus.yml:ro
+      - /var/lib/grafana:/var/lib/grafana
+    labels:
+      devops.config-checksum: "{{ grafana_datasource.checksum }}"

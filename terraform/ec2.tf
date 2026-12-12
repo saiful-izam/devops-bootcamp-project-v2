@@ -88,6 +88,10 @@ module "prometheus_monitoring" {
   iam_instance_profile        = aws_iam_instance_profile.deployment["monitoring"].name
   associate_public_ip_address = false
 
+  root_block_device = {
+    size = 16
+  }
+
   tags = {
     Name = "devops-monitoring"
   }

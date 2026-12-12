@@ -151,9 +151,10 @@ resource "aws_iam_role_policy" "ansible_controller" {
 
 resource "aws_s3_object" "ansible_deployment" {
   for_each = {
-    "deploy.yml"                  = file("${path.module}/../ansible/deploy.yml")
-    "monitoring.yml"              = file("${path.module}/../ansible/monitoring.yml")
-    "files/fetch-tunnel-token.py" = file("${path.module}/../ansible/files/fetch-tunnel-token.py")
+    "deploy.yml"                          = file("${path.module}/../ansible/deploy.yml")
+    "monitoring.yml"                      = file("${path.module}/../ansible/monitoring.yml")
+    "files/fetch-tunnel-token.py"         = file("${path.module}/../ansible/files/fetch-tunnel-token.py")
+    "templates/monitoring-compose.yml.j2" = file("${path.module}/../ansible/templates/monitoring-compose.yml.j2")
     "inventory.yml" = yamlencode({
       all = {
         vars = {
